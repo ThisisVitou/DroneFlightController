@@ -49,8 +49,8 @@
 #define REG_GYRO_XOUT_H   0x33
 #define REG_USER_CTRL     0x03
 
-#define REG_GYRO_CONFIG_1 0x01 // In Bank 2
-#define REG_ACCEL_CONFIG  0x14 // In Bank 2
+#define REG_PWR_MGMT_2    0x07
+
 
 // --- AK09916 Magnetometer Register Definitions ---
 #define MAG_WIA2          0x01  // Who Am I (Should be 0x09)
@@ -84,8 +84,26 @@ volatile float Ax, Ay, Az;
 volatile float Gx, Gy, Gz;
 volatile float Mx, My, Mz;
 
+
+// ---Calibration Variable
+float gyro_x_cal, gyro_y_cal, gyro_z_cal = 0;
+float acc_x_cal , acc_y_cal , acc_z_cal  = 0;
+
+typedef struct {
+    uint32_t magic_number;    // 0xCAFEBABE
+    float mag_offset[3];      // Hard Iron (Bias)
+    float mag_scale[3];       // Soft Iron (Scale)
+} Mag_Calibration_t;
+
+// STM32F411 Sector 7 Address (Safe for Black Pill)
+#define FLASH_STORAGE_ADDR 0x08060000
+
+// ---End Calibration Variable ---
+
 uint8_t i2c_buff[14]; // Buffer for Accel+Gyro
 uint8_t mag_buff[8];  // Buffer for Mag
+
+
 
 /* USER CODE END PV */
 
@@ -120,6 +138,12 @@ uint8_t Sensor_Init_Sequence() {
 	HAL_I2C_Mem_Write(&hi2c1, ICM20948_ADDR, REG_PWR_MGMT_1, 1, &data, 1, 100);
 	HAL_Delay(50);
 
+	// --- STEP 2. 5: Enable Accel and Gyro ---
+	ICM_SelectBank(0);
+	data = 0x00; // Enable accel and gyro (turn off sleep bits)
+	HAL_I2C_Mem_Write(&hi2c1, ICM20948_ADDR, REG_PWR_MGMT_2, 1, &data, 1, 100);
+	HAL_Delay(50);
+
 	// --- STEP 3: Disable I2C Master Mode ---
 	data = 0x00;
 	HAL_I2C_Mem_Write(&hi2c1, ICM20948_ADDR, REG_USER_CTRL, 1, &data, 1, 100);
@@ -134,23 +158,40 @@ uint8_t Sensor_Init_Sequence() {
 	HAL_I2C_Mem_Read(&hi2c1, AK09916_MAG_ADDR, MAG_WIA2, 1, &check, 1, 100);
 
 	if (check != 0x09) {
-	    return 0; // Fail
+	    return 0; // Fail - mag not detected
 	}
 
-	// --- STEP 6: Configure Magnetometer ---
-    // Reset Mag first (CNTL3 0x32 -> 0x01) helps stability
-    data = 0x01;
-    HAL_I2C_Mem_Write(&hi2c1, AK09916_MAG_ADDR, 0x32, 1, &data, 1, 100);
-    HAL_Delay(100);
+	// --- STEP 6: Reset Magnetometer ---
+	data = 0x01;
+	HAL_I2C_Mem_Write(&hi2c1, AK09916_MAG_ADDR, 0x32, 1, &data, 1, 100); // CNTL3 reset
+	HAL_Delay(100);
 
-	// CNTL2 (0x31) -> Continuous Mode 2 (100Hz) = 0x08
+	// --- STEP 7: Set Magnetometer to Single Measurement Mode First ---
+	// This "wakes up" the mag and ensures it's responsive
+	data = 0x01; // Single measurement mode
+	HAL_I2C_Mem_Write(&hi2c1, AK09916_MAG_ADDR, MAG_CNTL2, 1, &data, 1, 100);
+	HAL_Delay(50);
+
+	// Wait for first measurement to complete
+	uint8_t status;
+	uint8_t timeout = 100;
+	do {
+		HAL_I2C_Mem_Read(&hi2c1, AK09916_MAG_ADDR, MAG_ST1, 1, &status, 1, 100);
+		HAL_Delay(10);
+		timeout--;
+	} while (!(status & 0x01) && timeout > 0); // Wait for DRDY bit
+
+	if (timeout == 0) {
+		return 0; // Timeout waiting for mag data
+	}
+
+	// --- STEP 8: Now Set to Continuous Mode 2 (100Hz) ---
 	data = 0x08;
 	HAL_I2C_Mem_Write(&hi2c1, AK09916_MAG_ADDR, MAG_CNTL2, 1, &data, 1, 100);
-    HAL_Delay(50);
+	HAL_Delay(50);
 
 	return 1; // Success!
 }
-//--- sensor init end
 
 //--- Read data
 void Read_Sensor_Data() {
@@ -188,6 +229,116 @@ void Read_Sensor_Data() {
         }
 }
 //--- End read
+
+void IMU_Accel_Gyro_Cali(){
+	ICM_SelectBank(0);
+
+	for (int i = 0; i < 2000; i++)
+	{
+		HAL_I2C_Mem_Read(&hi2c1, ICM20948_ADDR, REG_ACCEL_XOUT_H, 1, i2c_buff, 12, 100);
+
+		int16_t temp_ax  = (int16_t)(i2c_buff[0]  << 8 | i2c_buff[1]);
+		int16_t temp_ay  = (int16_t)(i2c_buff[2]  << 8 | i2c_buff[3]);
+		int16_t temp_az  = (int16_t)(i2c_buff[4]  << 8 | i2c_buff[5]);
+
+		int16_t temp_gx  = (int16_t)(i2c_buff[6]  << 8 | i2c_buff[7]);
+		int16_t temp_gy  = (int16_t)(i2c_buff[8]  << 8 | i2c_buff[9]);
+		int16_t temp_gz  = (int16_t)(i2c_buff[10] << 8 | i2c_buff[11]);
+
+		acc_x_cal  += temp_ax;
+		acc_y_cal  += temp_ay;
+		acc_z_cal  += temp_az;
+		gyro_x_cal += temp_gx;
+		gyro_y_cal += temp_gy;
+		gyro_z_cal += temp_gz;
+
+		HAL_Delay(1);
+	}
+
+	acc_x_cal	/= 2000.0;
+	acc_y_cal	/= 2000.0;
+	acc_z_cal	/= 2000.0;
+	gyro_x_cal	/= 2000.0;
+	gyro_y_cal	/= 2000.0;
+	gyro_z_cal	/= 2000.0;
+
+	HAL_Delay(1000);
+
+	HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_8);
+	HAL_Delay(500);
+	HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_8);
+	HAL_Delay(500);
+
+	HAL_I2C_Mem_Read(&hi2c1, ICM20948_ADDR, REG_ACCEL_XOUT_H, 1, i2c_buff, 12, 0);
+}
+
+void IMU_Mag_Cali(Mag_Calibration_t *output_data){
+
+	int16_t mag_min[3] = {32000, 32000, 32000};
+	int16_t mag_max[3] = {-32000, -32000, -32000};
+
+
+	// 1. Signal start of calibration (LED ON)
+	HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_RESET); // Assuming PC13 or PA8 is LED
+	HAL_Delay(1000);
+
+	for (int i = 0; i < 3000; i++){
+		uint8_t st1;
+		HAL_I2C_Mem_Read(&hi2c1, AK09916_MAG_ADDR, MAG_ST1, 1, &st1, 1, 100);
+
+		if (st1 & 0x01) { // Data Ready bit
+				// Read HXL to ST2 (7 bytes) - Reading ST2 is required to release the data lock
+				if(HAL_I2C_Mem_Read(&hi2c1, AK09916_MAG_ADDR, MAG_HXL, 1, mag_buff, 8, 10) == HAL_OK) {
+					 // Check if Magnetic Sensor Overflow occurred (Bit 3 in ST2)
+					if (!(mag_buff[7] & 0x08)) {
+						// Little Endian
+						int16_t temp_Mag_X = (int16_t)(mag_buff[1] << 8 | mag_buff[0]);
+						int16_t temp_Mag_Y = (int16_t)(mag_buff[3] << 8 | mag_buff[2]);
+						int16_t temp_Mag_Z = (int16_t)(mag_buff[5] << 8 | mag_buff[4]);
+
+						// --- CALIBRATION LOGIC START ---
+
+	                    // Update X Min/Max
+	                    if (temp_Mag_X < mag_min[0]) mag_min[0] = temp_Mag_X;
+	                    if (temp_Mag_X > mag_max[0]) mag_max[0] = temp_Mag_X;
+
+	                    // Update Y Min/Max
+	                    if (temp_Mag_Y < mag_min[1]) mag_min[1] = temp_Mag_Y;
+	                    if (temp_Mag_Y > mag_max[1]) mag_max[1] = temp_Mag_Y;
+
+	                    // Update Z Min/Max
+	                    if (temp_Mag_Z < mag_min[2]) mag_min[2] = temp_Mag_Z;
+	                    if (temp_Mag_Z > mag_max[2]) mag_max[2] = temp_Mag_Z;
+
+	                    // --- CALIBRATION LOGIC END ---
+					}
+				}
+			}
+
+		HAL_Delay(10); // 10ms delay -> ~30 seconds total
+	} // end if
+
+	// 3. Compute Offsets (Hard Iron)
+    output_data->mag_offset[0] = (mag_max[0] + mag_min[0]) / 2.0f;
+    output_data->mag_offset[1] = (mag_max[1] + mag_min[1]) / 2.0f;
+    output_data->mag_offset[2] = (mag_max[2] + mag_min[2]) / 2.0f;
+
+    // 4. Compute Scale (Soft Iron)
+    float chord_x = ((float)(mag_max[0] - mag_min[0])) / 2.0f;
+    float chord_y = ((float)(mag_max[1] - mag_min[1])) / 2.0f;
+    float chord_z = ((float)(mag_max[2] - mag_min[2])) / 2.0f;
+
+    float avg_rad = (chord_x + chord_y + chord_z) / 3.0f;
+
+    output_data->mag_scale[0] = avg_rad / chord_x;
+    output_data->mag_scale[1] = avg_rad / chord_y;
+    output_data->mag_scale[2] = avg_rad / chord_z;
+
+    output_data->magic_number = 0xCAFEBABE;
+
+    // Signal End (Turn LED OFF)
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_SET);
+}
 
 void data_process(){
 	Gx = Gyro_X / GYRO_SENS;
@@ -241,18 +392,20 @@ int main(void)
   /* USER CODE BEGIN 2 */
 
   // Initializing Sensor
-    if (Sensor_Init_Sequence() != 1) {
-        // Handle Error (e.g., Blink LED)
-    	HAL_GPIO_WritePin(GPIOB, GPIO_PIN_2, GPIO_PIN_SET);
-        while(1);
-    }
+  if (Sensor_Init_Sequence() != 1) {
+	  // Handle Error (e.g., Blink LED)
+	  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_2, GPIO_PIN_SET);
+	  while(1);
+  }
+
+  IMU_Accel_Gyro_Cali();
 
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
 
-    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_2, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_2, GPIO_PIN_RESET);
 
   while (1)
   {
